@@ -73,7 +73,12 @@ func (r *HTTPReceiver) copyRequestBody(buf *bytes.Buffer, req *http.Request) (wr
 	if err != nil {
 		return 0, err
 	}
-	return io.Copy(buf, req.Body)
+	written, err = io.Copy(buf, req.Body)
+	if err == nil && r.traceForwarder != nil && strings.HasSuffix(req.URL.Path, "/traces") {
+		// buf is returned to bufferPool after decode, so hand the forwarder its own copy.
+		r.traceForwarder.enqueue(req, append([]byte(nil), buf.Bytes()...))
+	}
+	return written, err
 }
 
 func (r *HTTPReceiver) reserveBodySize(buf *bytes.Buffer, req *http.Request) error {
@@ -111,6 +116,10 @@ type HTTPReceiver struct {
 
 	telemetryCollector telemetry.TelemetryCollector
 	telemetryForwarder *TelemetryForwarder
+
+	// traceForwarder, when non-nil (DD_APM_TRACE_FORWARD_URL set), tees a copy of
+	// incoming trace payloads to a secondary endpoint, best-effort.
+	traceForwarder *traceForwarder
 
 	rateLimiterResponse int // HTTP status code when refusing
 
@@ -169,6 +178,8 @@ func NewHTTPReceiver(
 
 		telemetryCollector: telemetryCollector,
 		telemetryForwarder: telemetryForwarder,
+
+		traceForwarder: newTraceForwarder(os.Getenv(TraceForwardURLEnv), conf),
 
 		rateLimiterResponse: rateLimiterResponse,
 
@@ -263,6 +274,9 @@ func getConfiguredProfilingRequestTimeoutDuration(conf *config.AgentConfig) time
 // Start starts doing the HTTP server and is ready to receive traces
 func (r *HTTPReceiver) Start() {
 	r.telemetryForwarder.start()
+	if r.traceForwarder != nil {
+		r.traceForwarder.start()
+	}
 
 	if !r.conf.ReceiverEnabled {
 		log.Debug("HTTP Server is off: HTTPReceiver is disabled.")
@@ -428,6 +442,9 @@ func (r *HTTPReceiver) Stop() error {
 	}
 	r.wg.Wait()
 	r.telemetryForwarder.Stop()
+	if r.traceForwarder != nil {
+		r.traceForwarder.stop()
+	}
 	return nil
 }
 
